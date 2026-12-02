@@ -38,6 +38,7 @@ CREATE TABLE IF NOT EXISTS messages (
     role TEXT NOT NULL,
     content TEXT NOT NULL,
     sources_used TEXT,
+    retrieval_trace TEXT,
     tokens_in INTEGER DEFAULT 0,
     tokens_out INTEGER DEFAULT 0,
     cost REAL DEFAULT 0,
@@ -100,6 +101,9 @@ def init_db(path: Path) -> None:
         conv_cols = {row[1] for row in c.execute("PRAGMA table_info(conversations)")}
         if "topic_id" not in conv_cols:
             c.execute("ALTER TABLE conversations ADD COLUMN topic_id INTEGER")
+        msg_cols = {row[1] for row in c.execute("PRAGMA table_info(messages)")}
+        if "retrieval_trace" not in msg_cols:
+            c.execute("ALTER TABLE messages ADD COLUMN retrieval_trace TEXT")
 
         # Seed: ensure a default topic exists. Backfill any sources/conversations
         # without an assignment so the existing setup keeps working.

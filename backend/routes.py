@@ -4,12 +4,13 @@ import shutil
 import time
 from urllib.parse import urlparse
 from pathlib import Path
-from typing import Optional
+from typing import Literal, Optional
 
 from fastapi import APIRouter, Request, HTTPException, UploadFile, File
 from pydantic import BaseModel
 
 from . import db, config as cfgmod, sources, conversion, chat as chatmod, embedding as embmod, topics as topicmod, wiki as wikimod
+from .graphs import smart_lint, wiki_hitl, wiki_maintainer
 
 router = APIRouter()
 MAX_UPLOAD_BYTES = 200 * 1024 * 1024
@@ -76,6 +77,7 @@ class ConfigUpdate(BaseModel):
     active_provider: Optional[str] = None
     providers: Optional[dict] = None
     wiki: Optional[dict] = None
+    rag: Optional[dict] = None
 
 
 @router.get("/config")
@@ -114,6 +116,16 @@ def update_config(body: ConfigUpdate, request: Request):
         cfg.setdefault("wiki", {})
         for k, v in body.wiki.items():
             cfg["wiki"][k] = v
+    if body.rag:
+        cfg.setdefault("rag", {})
+        if "enabled" in body.rag:
+            cfg["rag"]["enabled"] = bool(body.rag["enabled"])
+        if "max_retrieval_rounds" in body.rag:
+            try:
+                rounds = int(body.rag["max_retrieval_rounds"])
+            except (TypeError, ValueError):
+                raise HTTPException(400, "max_retrieval_rounds must be an integer")
+            cfg["rag"]["max_retrieval_rounds"] = max(1, min(5, rounds))
     cfgmod.save_config(request.app.state.config_path, cfg)
     return _public_config(cfg)
 
@@ -621,10 +633,19 @@ class WikiIngestQA(BaseModel):
 @router.post("/wiki/ingest/qa")
 async def wiki_ingest_qa(body: WikiIngestQA, request: Request):
     cfg = cfgmod.load_config(request.app.state.config_path)
+    auto_apply = bool((cfg.get("wiki") or {}).get("auto_apply_ingest", False))
     try:
-        return await wikimod.ingest_qa(
-            request.app.state.wiki_dir, body.question, body.answer, cfg
+        return await wiki_hitl.start_wiki_hitl(
+            request.app.state.checkpoints_path,
+            kind="ingest_qa",
+            wiki_dir=request.app.state.wiki_dir,
+            cfg=cfg,
+            question=body.question,
+            answer=body.answer,
+            auto_apply=auto_apply,
         )
+    except ValueError as e:
+        raise HTTPException(400, str(e))
     except Exception as e:
         raise HTTPException(500, f"{type(e).__name__}: {e}")
 
@@ -677,13 +698,69 @@ def wiki_lint(request: Request):
 
 @router.post("/wiki/lint/llm")
 async def wiki_lint_llm(request: Request):
-    """LLM-based lint. Costs tokens — frontend should confirm before calling."""
+    """Map-Reduce Smart LLM lint (LangGraph `Send` API). Costs tokens."""
     wiki_dir = request.app.state.wiki_dir
     if not wikimod.is_initialized(wiki_dir):
         raise HTTPException(404, "Wiki not initialized")
     cfg = cfgmod.load_config(request.app.state.config_path)
     try:
-        return await wikimod.llm_lint(wiki_dir, cfg)
+        return await smart_lint.run_smart_lint(wiki_dir, cfg)
+    except Exception as e:
+        raise HTTPException(500, f"{type(e).__name__}: {e}")
+
+
+class WikiMaintainStart(BaseModel):
+    include_llm_lint: bool = True
+
+
+@router.post("/wiki/maintain/start")
+async def wiki_maintain_start(request: Request, body: WikiMaintainStart | None = None):
+    """Run Wiki Maintenance Supervisor Agent:
+    diagnostics (deterministic + Map-Reduce smart lint) → parallel router workers
+    → aggregated Maintenance Action Queue paused at LangGraph `interrupt()`.
+    """
+    wiki_dir = request.app.state.wiki_dir
+    if not wikimod.is_initialized(wiki_dir):
+        raise HTTPException(404, "Wiki not initialized")
+    cfg = cfgmod.load_config(request.app.state.config_path)
+    include_llm = True if body is None else bool(body.include_llm_lint)
+    try:
+        return await wiki_maintainer.start_wiki_maintenance(
+            request.app.state.checkpoints_path,
+            wiki_dir=wiki_dir,
+            cfg=cfg,
+            include_llm_lint=include_llm,
+        )
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except Exception as e:
+        raise HTTPException(500, f"{type(e).__name__}: {e}")
+
+
+class WikiMaintainResume(BaseModel):
+    thread_id: str
+    decision: Literal["apply", "cancel"]
+    selected_ids: list[str] = []
+
+
+@router.post("/wiki/maintain/resume")
+async def wiki_maintain_resume(body: WikiMaintainResume, request: Request):
+    """Resume an interrupted Wiki Maintenance Agent with human-selected proposals."""
+    wiki_dir = request.app.state.wiki_dir
+    if not wikimod.is_initialized(wiki_dir):
+        raise HTTPException(404, "Wiki not initialized")
+    cfg = cfgmod.load_config(request.app.state.config_path)
+    try:
+        return await wiki_maintainer.resume_wiki_maintenance(
+            request.app.state.checkpoints_path,
+            thread_id=body.thread_id,
+            decision=body.decision,
+            selected_ids=body.selected_ids,
+            cfg=cfg,
+            expected_wiki_dir=wiki_dir,
+        )
+    except ValueError as e:
+        raise HTTPException(400, str(e))
     except Exception as e:
         raise HTTPException(500, f"{type(e).__name__}: {e}")
 
@@ -761,10 +838,9 @@ class WikiRepairPlan(BaseModel):
 
 @router.post("/wiki/repair/plan")
 async def wiki_repair_plan(body: WikiRepairPlan, request: Request):
-    """LLM-driven plan-only repair for `duplicate` lint issues. Produces a
-    diff-able merge plan that the frontend previews; the user must POST to
-    /wiki/repair/apply with the returned `plan_id` to actually write.
-    Plans live in process memory for 5 minutes.
+    """HITL plan-only repair for `duplicate` lint issues via LangGraph interrupt().
+    Persisted in `data/checkpoints.db` so plans survive restarts and support
+    feedback-driven replanning via POST /wiki/hitl/resume.
     """
     wiki_dir = request.app.state.wiki_dir
     if not wikimod.is_initialized(wiki_dir):
@@ -778,7 +854,14 @@ async def wiki_repair_plan(body: WikiRepairPlan, request: Request):
             f"plan endpoint only supports category='duplicate' (got {category!r})",
         )
     try:
-        return await wikimod.plan_repair_duplicate(wiki_dir, issue, cfg)
+        return await wiki_hitl.start_wiki_hitl(
+            request.app.state.checkpoints_path,
+            kind="duplicate_merge",
+            wiki_dir=wiki_dir,
+            cfg=cfg,
+            issue=issue,
+            auto_apply=False,
+        )
     except ValueError as e:
         raise HTTPException(400, str(e))
     except FileNotFoundError as e:
@@ -793,16 +876,48 @@ class WikiRepairApply(BaseModel):
 
 @router.post("/wiki/repair/apply")
 async def wiki_repair_apply(body: WikiRepairApply, request: Request):
-    """Apply a previously planned repair. Snapshots old page content into
-    log.md before writing so a human can roll back manually if needed.
-    """
+    """Apply a previously planned repair (delegates to LangGraph HITL resume)."""
     wiki_dir = request.app.state.wiki_dir
     if not wikimod.is_initialized(wiki_dir):
         raise HTTPException(404, "Wiki not initialized")
+    cfg = cfgmod.load_config(request.app.state.config_path)
     try:
-        return await wikimod.apply_repair_plan(wiki_dir, body.plan_id)
+        return await wiki_hitl.resume_wiki_hitl(
+            request.app.state.checkpoints_path,
+            thread_id=body.plan_id,
+            decision="approve",
+            cfg=cfg,
+            expected_wiki_dir=wiki_dir,
+        )
     except ValueError as e:
         raise HTTPException(400, str(e))
+    except Exception as e:
+        raise HTTPException(500, f"{type(e).__name__}: {e}")
+
+
+class WikiHitlResume(BaseModel):
+    thread_id: str
+    decision: Literal["approve", "replan", "cancel"]
+    feedback: str = ""
+
+
+@router.post("/wiki/hitl/resume")
+async def wiki_hitl_resume(body: WikiHitlResume, request: Request):
+    """Resume an interrupted HITL Wiki workflow (approve / replan / cancel)."""
+    cfg = cfgmod.load_config(request.app.state.config_path)
+    try:
+        return await wiki_hitl.resume_wiki_hitl(
+            request.app.state.checkpoints_path,
+            thread_id=body.thread_id,
+            decision=body.decision,
+            feedback=body.feedback,
+            cfg=cfg,
+            expected_wiki_dir=request.app.state.wiki_dir,
+        )
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except FileNotFoundError as e:
+        raise HTTPException(404, f"Wiki page not found: {e}")
     except Exception as e:
         raise HTTPException(500, f"{type(e).__name__}: {e}")
 
@@ -842,6 +957,7 @@ class ChatRequest(BaseModel):
     conversation_id: int
     message: str
     sources: list[str] = []
+    use_history: bool = True
 
 
 @router.post("/chat")
@@ -852,6 +968,7 @@ async def send_chat(body: ChatRequest, request: Request):
             body.conversation_id, body.message, body.sources,
             request.app.state.resources_dir, cfg,
             wiki_dir=request.app.state.wiki_dir,
+            use_history=body.use_history,
         )
     except Exception as e:
         raise HTTPException(500, f"{type(e).__name__}: {e}")
