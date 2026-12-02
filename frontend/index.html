@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'self'">
 <title>myBookLM</title>
-<link rel="stylesheet" href="/static/styles.css">
+<link rel="stylesheet" href="/static/styles.css?v=4">
 </head>
 <body>
 <div id="app">
@@ -54,6 +54,10 @@
         <div id="messages"></div>
         <div class="chat-input-row">
           <textarea id="chat-input" placeholder="開始輸入..." rows="1"></textarea>
+          <label class="history-toggle" title="勾選時會將先前對話紀錄納入檢索與回答上下文">
+            <input type="checkbox" id="use-history-toggle" checked>
+            <span>歷史對話</span>
+          </label>
           <span id="sources-count">0 個來源</span>
           <button id="send-btn">→</button>
         </div>
@@ -170,7 +174,24 @@
         </fieldset>
 
         <fieldset>
+          <legend>智慧檢索路由 (LangGraph)</legend>
+          <p class="hint">啟用後，對話會先讀取已勾選來源的輕量目錄（<code>SKILL.md</code> / <code>wiki/index.md</code>）精準挑選章節與改寫查詢詞；若評分覺得資料不足，會自動重試補撈。</p>
+          <label class="checkbox-label">
+            <input type="checkbox" data-r="enabled">
+            啟用智慧檢索路由（關閉時退回舊版全文注入 / 單次向量查詢）
+          </label>
+          <label>最多檢索次數（1–5）
+            <input type="number" min="1" max="5" step="1" data-r="max_retrieval_rounds">
+            <span class="hint" style="margin-left:6px">預設 2（初查 + 最多重試 1 次）；設為 1 時跳過評分節點省一次呼叫</span>
+          </label>
+        </fieldset>
+
+        <fieldset>
           <legend>LLM Wiki</legend>
+          <label class="checkbox-label" style="margin-bottom:8px;">
+            <input type="checkbox" data-w="auto_apply_ingest">
+            Ingest 自動套用（勾選後「📖 存入 Wiki」將跳過 Diff 預覽確認，直接寫入檔案）
+          </label>
           <p class="hint">Wiki 被勾選時，這個模板會作為 system prompt 的開頭區塊。<code>{{wiki_content}}</code> 會被替換成檢索到的 wiki 頁面內容。</p>
           <label>System prompt 模板
             <textarea data-w="system_prompt_template" rows="6" style="width:100%;font-family:inherit;font-size:13px;"></textarea>
@@ -213,14 +234,34 @@
         <button class="modal-close" id="repair-modal-close">✕</button>
       </div>
       <div class="modal-body" id="repair-modal-body"></div>
+      <div class="repair-feedback-bar">
+        <input type="text" id="repair-feedback-input" placeholder="選填：輸入修改意見（例如：不要建新頁、改併入某頁），再點「🔄 重新生成」">
+      </div>
       <div class="modal-footer" id="repair-modal-footer">
         <button id="repair-cancel-btn">❌ 取消</button>
-        <button id="repair-regen-btn" title="重新讓 LLM 提一份合併計畫">🔄 重新生成</button>
+        <button id="repair-regen-btn" title="帶入上方意見，讓 LLM 重新規劃">🔄 重新生成</button>
         <button id="repair-apply-btn" class="primary">✅ 套用</button>
       </div>
     </div>
   </div>
+  <!-- Wiki Maintenance Agent Action Queue modal -->
+  <div id="maintain-modal" class="modal-backdrop" hidden>
+    <div class="modal repair-modal">
+      <div class="modal-header">
+        <div class="modal-title">
+          <h3 id="maintain-modal-title">🤖 Wiki 自動維護任務總表</h3>
+          <small id="maintain-modal-meta"></small>
+        </div>
+        <button class="modal-close" id="maintain-modal-close">✕</button>
+      </div>
+      <div class="modal-body" id="maintain-modal-body"></div>
+      <div class="modal-footer" id="maintain-modal-footer">
+        <button id="maintain-cancel-btn">❌ 取消</button>
+        <button id="maintain-apply-btn" class="primary">✅ 執行已勾選項目</button>
+      </div>
+    </div>
+  </div>
 <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
-<script src="/static/app.js"></script>
+<script src="/static/app.js?v=4"></script>
 </body>
 </html>

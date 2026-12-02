@@ -486,6 +486,9 @@ async function openWikiViewer() {
         <div class="wiki-toolbar">
           <button class="wiki-lint-btn" data-mode="cheap">🩺 結構檢查</button>
           <button class="wiki-lint-btn" data-mode="llm">🧠 用 LLM 深度檢查</button>
+          <button class="wiki-maintain-btn" title="執行 Map-Reduce Lint + 平行分流規劃，彙總維護總表供勾選套用">
+            🤖 自動維護 Agent
+          </button>
           <button class="wiki-migrate-btn" data-action="sources-plaintext"
             title="把所有頁面 ## Sources 區塊裡的 markdown link 轉成純文字（保留可見字）">
             🧹 Sources 純文字化
@@ -507,6 +510,9 @@ async function openWikiViewer() {
   });
   body.querySelectorAll(".wiki-lint-btn").forEach((btn) => {
     btn.addEventListener("click", () => runWikiLint(btn.dataset.mode, lintResults, body, contentEl));
+  });
+  body.querySelectorAll(".wiki-maintain-btn").forEach((btn) => {
+    btn.addEventListener("click", () => runWikiMaintainer(btn, body, contentEl));
   });
   body.querySelectorAll(".wiki-migrate-btn").forEach((btn) => {
     btn.addEventListener("click", () => runWikiMigration(btn, body, contentEl, lintResults));
@@ -706,34 +712,46 @@ function renderDiffTable(before, after) {
     </div>`;
 }
 
+let _activeRepairModalDismiss = null;
+let _repairModalBusy = false;
+
 // `wikiBody` and `contentEl` are the wiki viewer elements that should be
 // refreshed after a successful apply (so the lint panel + page count update).
-function openRepairModal(plan, issue, wikiBody, contentEl) {
+function openRepairModal(plan, issue, wikiBody, contentEl, opts = {}) {
   const modal = $("#repair-modal");
   const titleEl = $("#repair-modal-title");
   const metaEl = $("#repair-modal-meta");
   const bodyEl = $("#repair-modal-body");
+  const feedbackInput = $("#repair-feedback-input");
   const cancelBtn = $("#repair-cancel-btn");
   const regenBtn = $("#repair-regen-btn");
   const applyBtn = $("#repair-apply-btn");
 
-  titleEl.textContent = `合併重複頁 · 預覽 (${plan.kind || "duplicate-merge"})`;
-  const expiresIn = Math.max(
-    0, Math.round((plan.expires_at * 1000 - Date.now()) / 1000)
-  );
+  const isIngest = plan.kind === "ingest_qa";
+  const threadId = plan.thread_id || plan.plan_id;
+  titleEl.textContent = isIngest
+    ? `存入 Wiki · 預覽 Diff (第 ${plan.attempt || 1} 版)`
+    : `合併重複頁 · 預覽 (第 ${plan.attempt || 1} 版)`;
   metaEl.textContent =
     `tokens: ${plan.tokens_in || 0} in / ${plan.tokens_out || 0} out · ` +
-    `plan_id: ${plan.plan_id} · 5 分鐘內未套用會過期（剩 ${expiresIn}s）`;
+    `thread: ${threadId} · 已持久化至 checkpoints.db`;
+  if (feedbackInput) feedbackInput.value = "";
 
+  const roleLabels = {
+    primary: "保留為主頁（合併內容）",
+    secondary: "改為跳轉 stub",
+    create: "新建頁面",
+    update: "更新現有頁面",
+  };
   const sections = (plan.actions || []).map((act) => {
-    const role = act.role === "primary" ? "primary" : "secondary";
-    const roleLabel = role === "primary" ? "保留為主頁（合併內容）" : "改為跳轉 stub";
+    const role = act.role || "update";
+    const roleLabel = roleLabels[role] || role;
     return `
       <div class="repair-section">
         <div class="repair-section-header">
-          <span class="role-badge role-${role}">${role}</span>
+          <span class="role-badge role-${escapeHtml(role)}">${escapeHtml(role)}</span>
           <code>${escapeHtml(act.path)}</code>
-          <span style="color:#6b7280;">— ${roleLabel}</span>
+          <span style="color:#6b7280;">— ${escapeHtml(roleLabel)}</span>
         </div>
         ${renderDiffTable(act.before || "", act.after || "")}
       </div>`;
@@ -742,74 +760,116 @@ function openRepairModal(plan, issue, wikiBody, contentEl) {
   bodyEl.innerHTML = `
     ${plan.reasoning ? `<div class="repair-reasoning">💡 ${escapeHtml(plan.reasoning)}</div>` : ""}
     <div class="repair-meta-line">
-      套用前會把舊內容快照寫入 <code>log.md</code>，可手動還原。
+      套用前會把既有頁面的舊內容快照寫入 <code>log.md</code>，可手動還原。
     </div>
     ${sections}`;
 
   modal.hidden = false;
 
+  const resetBtns = () => {
+    _repairModalBusy = false;
+    cancelBtn.disabled = false;
+    regenBtn.disabled = false;
+    applyBtn.disabled = false;
+    if (feedbackInput) feedbackInput.disabled = false;
+    regenBtn.textContent = "🔄 重新生成";
+    applyBtn.textContent = "✅ 套用";
+  };
+  resetBtns();
+
   const close = () => {
+    _repairModalBusy = false;
+    _activeRepairModalDismiss = null;
     modal.hidden = true;
     cancelBtn.onclick = null;
     regenBtn.onclick = null;
     applyBtn.onclick = null;
   };
 
-  cancelBtn.onclick = close;
-  regenBtn.onclick = async () => {
+  const dismissAndCancel = async () => {
+    if (_repairModalBusy) return;
+    _repairModalBusy = true;
+    cancelBtn.disabled = true;
     regenBtn.disabled = true;
     applyBtn.disabled = true;
-    const origR = regenBtn.textContent;
-    regenBtn.innerHTML = '<span class="spinner"></span> 重新生成中…';
     try {
-      const newPlan = await api("/wiki/repair/plan", {
+      await api("/wiki/hitl/resume", {
         method: "POST",
-        body: { issue },
+        body: { thread_id: threadId, decision: "cancel" },
       });
-      // Re-render in place (handlers stay bound).
+    } catch { /* ignore cancel errors */ }
+    close();
+    if (opts.onCancel) opts.onCancel();
+  };
+
+  _activeRepairModalDismiss = dismissAndCancel;
+  cancelBtn.onclick = dismissAndCancel;
+
+  regenBtn.onclick = async () => {
+    if (_repairModalBusy) return;
+    const feedback = (feedbackInput ? feedbackInput.value : "").trim();
+    _repairModalBusy = true;
+    cancelBtn.disabled = true;
+    regenBtn.disabled = true;
+    applyBtn.disabled = true;
+    if (feedbackInput) feedbackInput.disabled = true;
+    regenBtn.innerHTML = '<span class="spinner"></span> 重新規劃中…';
+    try {
+      const newPlan = await api("/wiki/hitl/resume", {
+        method: "POST",
+        body: { thread_id: threadId, decision: "replan", feedback },
+      });
       close();
-      openRepairModal(newPlan, issue, wikiBody, contentEl);
+      if (newPlan.status === "pending_review") {
+        openRepairModal(newPlan, issue, wikiBody, contentEl, opts);
+      } else {
+        alert("重新規劃未產生任何變更。");
+        if (opts.onCancel) opts.onCancel();
+      }
     } catch (err) {
       alert("重新生成失敗：" + err.message);
-      regenBtn.disabled = false;
-      applyBtn.disabled = false;
-      regenBtn.textContent = origR;
+      resetBtns();
     }
   };
+
   applyBtn.onclick = async () => {
+    if (_repairModalBusy) return;
+    const summaryLines = isIngest
+      ? (plan.actions || []).map((a) => `  ${a.role}: ${a.path}`).join("\n")
+      : `  primary:   ${plan.primary}\n  secondary: ${plan.secondary}`;
     if (!confirm(
-      `✅ 套用合併計畫？\n\n` +
-      `  primary:   ${plan.primary}\n` +
-      `  secondary: ${plan.secondary}\n\n` +
-      "舊內容會快照進 log.md。"
+      `✅ 套用此 Wiki 變更計畫？\n\n${summaryLines}\n\n既有頁面的舊內容會快照進 log.md。`
     )) return;
+    _repairModalBusy = true;
     applyBtn.disabled = true;
     regenBtn.disabled = true;
     cancelBtn.disabled = true;
-    const origA = applyBtn.textContent;
+    if (feedbackInput) feedbackInput.disabled = true;
     applyBtn.innerHTML = '<span class="spinner"></span> 套用中…';
     try {
-      const r = await api("/wiki/repair/apply", {
+      const r = await api("/wiki/hitl/resume", {
         method: "POST",
-        body: { plan_id: plan.plan_id },
+        body: { thread_id: threadId, decision: "approve" },
       });
       close();
-      alert(
-        `✓ 已套用合併計畫\n` +
-        `  共改了 ${r.applied.length} 頁\n` +
-        `  (snapshot 已寫入 log.md)`
-      );
-      // Both pages are now structurally different — easiest is to refresh
-      // wiki info + drop the duplicate row from the LLM lint panel.
-      await refreshWikiAfterFix(wikiBody, contentEl, {
-        category: "duplicate", page: issue.page,
-      });
+      const appliedCount = (r.applied || r.operations || []).length;
+      if (opts.onApplied) {
+        await opts.onApplied(r);
+      } else {
+        alert(
+          `✓ 已套用合併計畫\n` +
+          `  共改了 ${appliedCount} 頁\n` +
+          `  (snapshot 已寫入 log.md)`
+        );
+        if (wikiBody && contentEl && issue) {
+          await refreshWikiAfterFix(wikiBody, contentEl, {
+            category: "duplicate", page: issue.page,
+          });
+        }
+      }
     } catch (err) {
       alert("套用失敗：" + err.message);
-      applyBtn.disabled = false;
-      regenBtn.disabled = false;
-      cancelBtn.disabled = false;
-      applyBtn.textContent = origA;
+      resetBtns();
     }
   };
 }
@@ -818,9 +878,297 @@ function openRepairModal(plan, issue, wikiBody, contentEl) {
 (function bindRepairModalClose() {
   const modal = $("#repair-modal");
   if (!modal) return;
-  $("#repair-modal-close").addEventListener("click", () => { modal.hidden = true; });
+  const handleDismiss = () => {
+    if (_repairModalBusy) return;
+    if (_activeRepairModalDismiss) {
+      _activeRepairModalDismiss();
+    } else {
+      modal.hidden = true;
+    }
+  };
+  $("#repair-modal-close").addEventListener("click", handleDismiss);
   modal.addEventListener("click", (e) => {
-    if (e.target === modal) modal.hidden = true;
+    if (e.target === modal) handleDismiss();
+  });
+})();
+
+// ---------- Wiki Maintenance Agent Modal ----------
+
+let _activeMaintainDismiss = null;
+let _maintainModalBusy = false;
+
+async function jumpToContradictionConv(conv) {
+  if (state.topicId && state.topicId !== conv.topic_id) {
+    state.topicId = 0;
+    localStorage.setItem(SAVED_TOPIC_KEY, "0");
+    await loadTopics();
+  }
+  if (state.wikiInfo && state.wikiInfo.exists) {
+    state.selected.add(WIKI_SLUG);
+  }
+  const srcModal = $("#source-modal");
+  if (srcModal) srcModal.hidden = true;
+  const mModal = $("#maintain-modal");
+  if (mModal) mModal.hidden = true;
+  switchTab("chat");
+  await loadConvs();
+  state.convId = conv.conversation_id;
+  const picker = $("#conv-picker");
+  if (picker) picker.value = String(conv.conversation_id);
+  await loadMessages();
+  const input = $("#chat-input");
+  if (input) {
+    input.value = conv.seed_message || "";
+    input.focus();
+  }
+  updateSourcesCount();
+}
+
+async function runWikiMaintainer(btn, wikiBody, contentEl) {
+  const includeLlm = confirm(
+    "🤖 啟動 Wiki 自動維護 Agent？\n\n" +
+    "流程：\n" +
+    "1. 跑結構檢查 + Map-Reduce 平行 LLM 深度檢查\n" +
+    "2. 依問題類型平行分流規劃（斷鏈 / 孤兒頁 / 重複頁 / 矛盾）\n" +
+    "3. 暫停並顯示「維護任務總表」，等你勾選確認後才會實際寫入檔案。\n\n" +
+    "（按「確定」啟動完整維護；想取消請按「取消」）"
+  );
+  if (!includeLlm) return;
+
+  const orig = btn.textContent;
+  btn.disabled = true;
+  btn.innerHTML = '<span class="spinner"></span> 掃描規劃中…';
+  try {
+    const plan = await api("/wiki/maintain/start", {
+      method: "POST",
+      body: { include_llm_lint: true },
+    });
+    if (plan.status === "clean") {
+      const unhandled = (plan.unhandled_issues || []).length;
+      alert(
+        `✨ Wiki 狀態良好！沒有可自動分流修復的項目。\n` +
+        `${plan.lint_summary || ""}` +
+        (unhandled ? `\n（另有 ${unhandled} 個僅供參考的結構/語義提示）` : "")
+      );
+      return;
+    }
+    openMaintainModal(plan, wikiBody, contentEl);
+  } catch (e) {
+    alert("自動維護 Agent 執行失敗：" + e.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = orig;
+  }
+}
+
+function _renderProposalDetail(prop) {
+  const payload = prop.payload || {};
+  if (prop.category === "duplicate" && Array.isArray(payload.actions) && payload.actions.length) {
+    return payload.actions.map((act) => `
+      <div class="repair-section" style="margin-top:6px;">
+        <div class="repair-section-header">
+          <span class="role-badge role-${escapeHtml(act.role || "update")}">${escapeHtml(act.role || "")}</span>
+          <code>${escapeHtml(act.path || "")}</code>
+        </div>
+        ${renderDiffTable(act.before || "", act.after || "")}
+      </div>`).join("");
+  }
+  if (prop.category === "orphan" && Array.isArray(payload.partners) && payload.partners.length) {
+    return `<ul class="maintain-partner-list">${payload.partners.map((p) =>
+      `<li><code>${escapeHtml(p.path)}</code>：${escapeHtml(p.reason || "")}</li>`
+    ).join("")}</ul>`;
+  }
+  if (prop.category === "contradiction" && payload.seed_message) {
+    return `<pre class="maintain-seed-preview">${escapeHtml(payload.seed_message)}</pre>`;
+  }
+  if (prop.detail) {
+    return `<div class="maintain-detail-text">${escapeHtml(prop.detail)}</div>`;
+  }
+  return "";
+}
+
+function openMaintainModal(plan, wikiBody, contentEl) {
+  const modal = $("#maintain-modal");
+  const titleEl = $("#maintain-modal-title");
+  const metaEl = $("#maintain-modal-meta");
+  const bodyEl = $("#maintain-modal-body");
+  const cancelBtn = $("#maintain-cancel-btn");
+  const applyBtn = $("#maintain-apply-btn");
+
+  const threadId = plan.thread_id;
+  const proposals = plan.proposals || [];
+  const unhandled = plan.unhandled_issues || [];
+
+  titleEl.textContent = `🤖 Wiki 自動維護任務總表（${proposals.length} 項提案）`;
+  metaEl.textContent =
+    `掃描 ${plan.pages_scanned || 0}/${plan.pages_total || 0} 頁` +
+    (plan.batches_run ? ` (${plan.batches_run} 批次平行)` : "") +
+    ` · tokens: ${plan.tokens_in || 0} in / ${plan.tokens_out || 0} out · thread: ${threadId}`;
+
+  const catLabels = {
+    broken_link: "🔗 斷鏈",
+    orphan: "🏝 孤兒頁",
+    duplicate: "👯 重複合併",
+    contradiction: "⚡ 矛盾討論",
+  };
+
+  const itemsHtml = proposals.map((prop) => {
+    const isReady = prop.status === "ready";
+    const checked = isReady && prop.auto_selected !== false ? "checked" : "";
+    const disabled = isReady ? "" : "disabled";
+    const conflicts = Array.isArray(prop.conflicts_with) && prop.conflicts_with.length
+      ? `<span class="maintain-conflict" title="與其他提案共用相同頁面，套用時會依安全順序處理">⚠ 共用頁：${escapeHtml(prop.conflicts_with.join(", "))}</span>`
+      : "";
+    const statusBadge = !isReady
+      ? `<span class="maintain-status-skip">${escapeHtml(prop.status === "error" ? "規劃失敗" : "略過")}</span>`
+      : "";
+    const previewBody = _renderProposalDetail(prop);
+    const previewHtml = previewBody
+      ? `<details class="maintain-preview"><summary>檢視提案詳情 / Diff</summary>${previewBody}</details>`
+      : "";
+
+    return `
+      <div class="maintain-item ${isReady ? "" : "is-disabled"}">
+        <label class="maintain-item-header">
+          <input type="checkbox" class="maintain-cb" value="${escapeHtml(prop.id)}" ${checked} ${disabled}>
+          <span class="maintain-badge maintain-badge-${escapeHtml(prop.category)}">${escapeHtml(catLabels[prop.category] || prop.category)}</span>
+          <strong class="maintain-item-title">${escapeHtml(prop.title || prop.page || prop.id)}</strong>
+          ${conflicts}${statusBadge}
+        </label>
+        <div class="maintain-item-summary">${escapeHtml(prop.summary || "")}</div>
+        ${previewHtml}
+      </div>`;
+  }).join("");
+
+  const unhandledHtml = unhandled.length
+    ? `<details class="maintain-unhandled">
+         <summary>ℹ 其他未自動分流項目（${unhandled.length} 項，僅供參考）</summary>
+         <ul>${unhandled.map((u) =>
+           `<li><code>${escapeHtml(u.category || "")}</code> <code>${escapeHtml(u.page || "")}</code> — ${escapeHtml(u.detail || "")}</li>`
+         ).join("")}</ul>
+       </details>`
+    : "";
+
+  bodyEl.innerHTML = `
+    ${plan.lint_summary ? `<div class="repair-reasoning">📋 ${escapeHtml(plan.lint_summary)}</div>` : ""}
+    <div class="repair-meta-line">
+      勾選要執行的維護項目後按「✅ 執行」：系統會在鎖內依安全順序（合併 → 斷鏈 → 孤兒頁 → 矛盾建串）循序執行，並先將舊檔快照至 <code>log.md</code>。
+    </div>
+    <div class="maintain-list">${itemsHtml}</div>
+    ${unhandledHtml}`;
+
+  const syncApplyLabel = () => {
+    const cnt = bodyEl.querySelectorAll(".maintain-cb:checked").length;
+    applyBtn.textContent = `✅ 執行已勾選項目 (${cnt})`;
+    applyBtn.disabled = _maintainModalBusy || cnt === 0;
+  };
+  bodyEl.querySelectorAll(".maintain-cb").forEach((cb) => cb.addEventListener("change", syncApplyLabel));
+
+  _maintainModalBusy = false;
+  cancelBtn.disabled = false;
+  cancelBtn.textContent = "❌ 取消";
+  applyBtn.hidden = false;
+  syncApplyLabel();
+  modal.hidden = false;
+
+  const close = () => {
+    _maintainModalBusy = false;
+    _activeMaintainDismiss = null;
+    modal.hidden = true;
+    cancelBtn.onclick = null;
+    applyBtn.onclick = null;
+  };
+
+  const dismissAndCancel = async () => {
+    if (_maintainModalBusy) return;
+    _maintainModalBusy = true;
+    cancelBtn.disabled = true;
+    applyBtn.disabled = true;
+    try {
+      await api("/wiki/maintain/resume", {
+        method: "POST",
+        body: { thread_id: threadId, decision: "cancel", selected_ids: [] },
+      });
+    } catch { /* ignore */ }
+    close();
+  };
+
+  _activeMaintainDismiss = dismissAndCancel;
+  cancelBtn.onclick = dismissAndCancel;
+
+  applyBtn.onclick = async () => {
+    if (_maintainModalBusy) return;
+    const selectedIds = Array.from(bodyEl.querySelectorAll(".maintain-cb:checked")).map((cb) => cb.value);
+    if (!selectedIds.length) return;
+    if (!confirm(`確定執行已勾選的 ${selectedIds.length} 項維護任務？\n（所有修改都會先備份快照至 log.md）`)) return;
+
+    _maintainModalBusy = true;
+    cancelBtn.disabled = true;
+    applyBtn.disabled = true;
+    applyBtn.innerHTML = '<span class="spinner"></span> 執行維護中…';
+    try {
+      const r = await api("/wiki/maintain/resume", {
+        method: "POST",
+        body: { thread_id: threadId, decision: "apply", selected_ids: selectedIds },
+      });
+      // Render execution report right inside modal
+      const resRows = (r.results || []).map((item) => {
+        const icon = item.ok ? "✅" : item.skipped ? "⏭" : "❌";
+        const jumpBtn = item.conversation
+          ? `<button class="maintain-jump-btn" data-pid="${escapeHtml(item.id)}">💬 前往討論</button>`
+          : "";
+        return `
+          <div class="maintain-report-row">
+            <span>${icon} <strong>${escapeHtml(item.title || item.id)}</strong> — ${escapeHtml(item.detail || "")}</span>
+            ${jumpBtn}
+          </div>`;
+      }).join("");
+      bodyEl.innerHTML = `
+        <div class="repair-reasoning">✨ 維護執行完成（累計 tokens：${r.tokens_in || 0} in / ${r.tokens_out || 0} out）</div>
+        <div class="maintain-report">${resRows || "無執行項目"}</div>`;
+
+      const convMap = {};
+      (r.created_conversations || []).forEach((c) => { convMap[c.proposal_id] = c; });
+      bodyEl.querySelectorAll(".maintain-jump-btn").forEach((b) => {
+        b.addEventListener("click", () => {
+          const conv = convMap[b.dataset.pid];
+          if (conv) jumpToContradictionConv(conv);
+        });
+      });
+
+      _maintainModalBusy = false;
+      _activeMaintainDismiss = close;
+      applyBtn.hidden = true;
+      cancelBtn.disabled = false;
+      cancelBtn.textContent = "關閉";
+      cancelBtn.onclick = close;
+
+      if (wikiBody && contentEl) {
+        await refreshWikiAfterFix(wikiBody, contentEl);
+      }
+    } catch (err) {
+      alert("執行維護失敗：" + err.message);
+      _maintainModalBusy = false;
+      cancelBtn.disabled = false;
+      syncApplyLabel();
+    }
+  };
+}
+
+(function bindMaintainModalClose() {
+  const modal = $("#maintain-modal");
+  if (!modal) return;
+  const handleDismiss = () => {
+    if (_maintainModalBusy) return;
+    if (_activeMaintainDismiss) {
+      _activeMaintainDismiss();
+    } else {
+      modal.hidden = true;
+    }
+  };
+  $("#maintain-modal-close").addEventListener("click", handleDismiss);
+  modal.addEventListener("click", (e) => {
+    if (e.target === modal) handleDismiss();
   });
 })();
 
@@ -1709,6 +2057,91 @@ function renderMessages(msgs) {
   updateSessionDisplay();
   scrollMessages();
 }
+function parseRetrievalTrace(raw) {
+  if (!raw) return [];
+  if (Array.isArray(raw)) return raw;
+  if (typeof raw === "string") {
+    try {
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch { return []; }
+  }
+  return [];
+}
+
+function renderRetrievalTraceHtml(rawTrace) {
+  const trace = parseRetrievalTrace(rawTrace);
+  if (!trace.length) return "";
+  let wikiCount = 0;
+  let chapterCount = 0;
+  let chunkCount = 0;
+  const roundBlocks = trace.map((step) => {
+    const wikiPages = step.wiki_pages || [];
+    const skillChapters = step.skill_chapters || {};
+    const embQueries = step.embedding_queries || {};
+    wikiCount += wikiPages.length;
+    const chItems = [];
+    Object.entries(skillChapters).forEach(([slug, files]) => {
+      if (!Array.isArray(files) || !files.length) return;
+      chapterCount += files.length;
+      chItems.push(`<code>${escapeHtml(slug)}</code>: ${files.map((f) => escapeHtml(f)).join(", ")}`);
+    });
+    const embItems = [];
+    Object.entries(embQueries).forEach(([slug, qList]) => {
+      if (!Array.isArray(qList)) return;
+      qList.forEach((q) => {
+        if (!q || typeof q !== "object") return;
+        if (q.error) {
+          embItems.push(`<code>${escapeHtml(slug)}</code> 「${escapeHtml(q.query)}」 ⚠ ${escapeHtml(q.error)}`);
+        } else {
+          const hits = Number(q.hits) || 0;
+          const newChunks = Number(q.new_chunks) || 0;
+          chunkCount += newChunks;
+          embItems.push(`<code>${escapeHtml(slug)}</code> 「${escapeHtml(q.query)}」 (${hits} 命中 / +${newChunks} 新片段)`);
+        }
+      });
+    });
+
+    const lines = [];
+    if (step.reasoning) {
+      const fbBadge = step.fallback ? ' <span class="trace-badge trace-warn">fallback</span>' : "";
+      lines.push(`<div class="trace-reason">規劃：${escapeHtml(step.reasoning)}${fbBadge}</div>`);
+    }
+    if (wikiPages.length) {
+      lines.push(`<div>Wiki：${wikiPages.map((p) => `<code>${escapeHtml(p)}</code>`).join(", ")}</div>`);
+    }
+    if (chItems.length) {
+      lines.push(`<div>章節：${chItems.join("；")}</div>`);
+    }
+    if (embItems.length) {
+      lines.push(`<div>向量：${embItems.join("；")}</div>`);
+    }
+    if (!wikiPages.length && !chItems.length && !embItems.length) {
+      lines.push(`<div class="trace-empty">（本輪未新增檢索項目）</div>`);
+    }
+    if (step.evaluation) {
+      const ev = step.evaluation;
+      const badge = ev.sufficient
+        ? '<span class="trace-badge trace-ok">✅ 足夠</span>'
+        : '<span class="trace-badge trace-retry">🔄 補撈</span>';
+      const detail = [ev.reason, ev.missing_info ? `缺口：${ev.missing_info}` : ""].filter(Boolean).join(" · ");
+      lines.push(`<div class="trace-eval">評分：${badge} ${escapeHtml(detail)}</div>`);
+    }
+    return `<div class="trace-round"><div class="trace-round-title">第 ${escapeHtml(String(step.round || "?"))} 輪</div>${lines.join("")}</div>`;
+  });
+
+  const statParts = [`共 ${trace.length} 輪`];
+  if (wikiCount) statParts.push(`${wikiCount} 頁 Wiki`);
+  if (chapterCount) statParts.push(`${chapterCount} 章節`);
+  if (chunkCount) statParts.push(`${chunkCount} 向量片段`);
+
+  return `
+    <details class="retrieval-trace">
+      <summary>🔍 檢索軌跡（${escapeHtml(statParts.join(" · "))}）</summary>
+      <div class="trace-body">${roundBlocks.join("")}</div>
+    </details>`;
+}
+
 function appendMessage(m, updateCounter = true) {
   const box = $("#messages");
   if (box.querySelector(".empty-chat")) box.innerHTML = "";
@@ -1719,6 +2152,7 @@ function appendMessage(m, updateCounter = true) {
   if (m.tokens_in || m.tokens_out) parts.push(`${m.tokens_in || 0} in / ${m.tokens_out || 0} out`);
   if (m.cost) parts.push(`$${Number(m.cost).toFixed(4)}`);
   if (m.sources_used) parts.push(`來源：${m.sources_used}`);
+  const traceHtml = m.role === "assistant" ? renderRetrievalTraceHtml(m.retrieval_trace) : "";
   const metaHtml = parts.length ? `<div class="meta">${escapeHtml(parts.join(" · "))}</div>` : "";
   const actionsHtml = m.role === "assistant"
     ? `<div class="msg-actions">
@@ -1737,6 +2171,7 @@ function appendMessage(m, updateCounter = true) {
       ${expandBtnHtml}
     </div>
     ${contentHtml}
+    ${traceHtml}
     ${metaHtml}
     ${actionsHtml}`;
   if (m.role === "assistant") {
@@ -1796,7 +2231,25 @@ async function saveToWiki(msgDiv, answer, btn) {
       method: "POST",
       body: { question, answer },
     });
-    const ops = r.operations || [];
+    if (r.status === "pending_review") {
+      btn.textContent = orig;
+      btn.disabled = false;
+      openRepairModal(r, null, null, null, {
+        onApplied: async (appliedRes) => {
+          const ops = appliedRes.operations || appliedRes.applied || [];
+          btn.textContent = `✓ ${ops.length} 個操作`;
+          btn.disabled = true;
+          setTimeout(() => { btn.textContent = orig; btn.disabled = false; }, 2500);
+          loadSources();
+        },
+        onCancel: () => {
+          btn.textContent = orig;
+          btn.disabled = false;
+        },
+      });
+      return;
+    }
+    const ops = r.operations || r.applied || [];
     const summary = ops.length
       ? ops.map((o) => `${o.action} ${o.path}`).join(", ")
       : "(無操作)";
@@ -1863,11 +2316,23 @@ function appendLoadingBubble() {
   return div;
 }
 
+// Persist "use conversation history" checkbox preference
+(function setupUseHistoryToggle() {
+  const cb = $("#use-history-toggle");
+  if (!cb) return;
+  const saved = localStorage.getItem("useHistory");
+  if (saved !== null) cb.checked = saved === "true";
+  cb.addEventListener("change", () => {
+    localStorage.setItem("useHistory", String(cb.checked));
+  });
+})();
+
 async function sendChat() {
   const input = $("#chat-input");
   const msg = input.value.trim();
   if (!msg) return;
   const cid = await ensureConversation();
+  const useHistory = $("#use-history-toggle") ? $("#use-history-toggle").checked : true;
   input.value = "";
   appendMessage({ role: "user", content: msg }, false);
   const loader = appendLoadingBubble();
@@ -1876,13 +2341,19 @@ async function sendChat() {
   try {
     const r = await api("/chat", {
       method: "POST",
-      body: { conversation_id: cid, message: msg, sources: Array.from(state.selected) },
+      body: {
+        conversation_id: cid,
+        message: msg,
+        sources: Array.from(state.selected),
+        use_history: useHistory,
+      },
     });
     loader.remove();
     appendMessage({
       role: "assistant", content: r.content,
       tokens_in: r.tokens_in, tokens_out: r.tokens_out, cost: r.cost,
       sources_used: (r.sources_used || []).join(","),
+      retrieval_trace: r.retrieval_trace || null,
     });
   } catch (err) {
     loader.remove();
@@ -2163,14 +2634,28 @@ async function loadConfig() {
       }
     });
   });
+  // RAG block
+  const rcfg = state.config.rag || {};
+  $$("[data-r]").forEach((input) => {
+    const key = input.dataset.r;
+    if (input.type === "checkbox") {
+      input.checked = rcfg[key] !== false;
+    } else {
+      input.value = rcfg[key] ?? "";
+    }
+  });
   // Wiki block
   const wcfg = state.config.wiki || {};
   $$("[data-w]").forEach((input) => {
-    input.value = wcfg[input.dataset.w] ?? "";
+    if (input.type === "checkbox") {
+      input.checked = Boolean(wcfg[input.dataset.w]);
+    } else {
+      input.value = wcfg[input.dataset.w] ?? "";
+    }
   });
 }
 $("#save-settings").addEventListener("click", async () => {
-  const payload = { active_provider: $("#active-provider").value, providers: {}, wiki: {} };
+  const payload = { active_provider: $("#active-provider").value, providers: {}, wiki: {}, rag: {} };
   ["claude", "gemini", "grok", "ollama", "openai"].forEach((name) => {
     const obj = {};
     $$(`[data-p="${name}"]`).forEach((input) => {
@@ -2187,8 +2672,20 @@ $("#save-settings").addEventListener("click", async () => {
     });
     payload.providers[name] = obj;
   });
+  $$("[data-r]").forEach((input) => {
+    const key = input.dataset.r;
+    if (input.type === "checkbox") {
+      payload.rag[key] = input.checked;
+    } else if (input.type === "number") {
+      const clamped = Math.max(1, Math.min(5, parseInt(input.value, 10) || 2));
+      payload.rag[key] = clamped;
+      input.value = String(clamped);
+    } else {
+      payload.rag[key] = input.value;
+    }
+  });
   $$("[data-w]").forEach((input) => {
-    payload.wiki[input.dataset.w] = input.value;
+    payload.wiki[input.dataset.w] = input.type === "checkbox" ? input.checked : input.value;
   });
   try {
     await api("/config", { method: "POST", body: payload });

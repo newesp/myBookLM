@@ -6,9 +6,14 @@ from .wiki import DEFAULT_SYSTEM_PROMPT_TEMPLATE, DEFAULT_PAGE_SEPARATOR
 
 DEFAULT_CONFIG = {
     "active_provider": "ollama",
+    "rag": {
+        "enabled": True,
+        "max_retrieval_rounds": 2,
+    },
     "wiki": {
         "system_prompt_template": DEFAULT_SYSTEM_PROMPT_TEMPLATE,
         "page_separator": DEFAULT_PAGE_SEPARATOR,
+        "auto_apply_ingest": False,
     },
     "providers": {
         "claude": {
@@ -59,6 +64,17 @@ def load_config(path: Path) -> dict:
         return deepcopy(DEFAULT_CONFIG)
     merged = deepcopy(DEFAULT_CONFIG)
     merged["active_provider"] = data.get("active_provider", merged["active_provider"])
+    # rag block (deep-merge with safe bounds)
+    user_rag = data.get("rag") or {}
+    if isinstance(user_rag, dict):
+        if "enabled" in user_rag:
+            merged["rag"]["enabled"] = bool(user_rag["enabled"])
+        if "max_retrieval_rounds" in user_rag:
+            try:
+                rounds = int(user_rag["max_retrieval_rounds"])
+            except (TypeError, ValueError):
+                rounds = merged["rag"]["max_retrieval_rounds"]
+            merged["rag"]["max_retrieval_rounds"] = max(1, min(5, rounds))
     # wiki block (deep-merge so users can override individual fields)
     user_wiki = data.get("wiki") or {}
     for k, v in user_wiki.items():

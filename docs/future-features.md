@@ -8,28 +8,6 @@ Mark items as done by moving them to a "Done" section at the bottom (with date).
 
 ## 其他想法
 
-### LLM lint 的 smart sampling（目前是暫時解法）
-
-**現狀**：`wiki.llm_lint()` 把全部頁面 dump 進 prompt，超過 `LINT_PAGES_DUMP_BUDGET`（50k chars）後直接截斷，回 `truncated: True`。Prompt 註解（`prompts/lint.md` 開頭）寫了「會 sample 一個 subset」，但實作只是 first-N 截斷，**沒做真正的 sampling**。
-
-**問題**
-- 大 wiki（超過 50k）時被截掉的頁可能是最該被 lint 的
-- LLM 看到「treat omitted as out-of-scope」但 deterministic 規則的 orphan / missing_required_section 仍然要靠完整 page list 判斷
-- 截斷恰好停在某頁中間時 LLM 容易誤判
-
-**正解（待實作）**
-1. **優先採樣**這些頁（一定要進 dump）：
-   - `index.md` 全部
-   - `deterministic_lint()` 已標出 issue 的頁（含 orphan / missing_*）
-   - 最近 N 次 ingest 寫過的頁（讀 log.md tail）
-2. **次要採樣**剩餘預算內隨機抽樣其他頁
-3. Prompt 顯式告知哪些頁是「重點檢查」、哪些只是 context
-4. 估算 token 數而非 char 數（不同 provider 比例不同）
-5. 拆成多個 LLM 呼叫並合併結果（每批一個 type 子目錄？）
-
-**安全度**：高。不影響功能。  
-**估時**：~半天（要寫 sampling 策略 + 測幾個邊界情況）
-
 ### Wiki 顯示 slug → display name 查表
 
 當前 Sources 區塊存純 slug（如 `jed-mckenna-notebook §06`）。可加 render 層：
@@ -65,6 +43,17 @@ lint.md 提到 "data gaps that could be filled with a web search" — 將來可�
 
 ## Done
 
+- **2026-11-23 — LangGraph Phase 3: Map-Reduce Smart Lint + Wiki 維護分流 Agent**
+  - `backend/graphs/smart_lint.py` — 使用 LangGraph `Send` API 實作優先採樣（`deterministic_lint` 問題頁 + `log.md` 最近變更頁優先，其餘依 `PAGE_TYPES` 分組）→ 整頁分批（依模型 `context_chars_limit` 控預算）→ 平行 `lint_batch`（`Semaphore(4)` 控流 + 單批容錯隔離）→ Reduce 跨批無序對去重；升級 `POST /api/wiki/lint/llm`
+  - `backend/graphs/wiki_maintainer.py` — 兩階段安全並行 Supervisor/Router Agent：診斷 → `Send` 平行分流 4 類唯讀專責節點（`broken_link` / `orphan` / `duplicate` / `contradiction`）→ 偵測跨提案共用頁衝突 → `interrupt()` 呈現「維護任務總表」→ 使用者勾選後於 per-wiki lock 內依安全順序循序執行（`duplicate` → `broken_link` → `orphan` → 重建 index 與斷鏈掃描 → 建立 `contradiction` 討論串）
+  - 新增 `POST /api/wiki/maintain/start`、`POST /api/wiki/maintain/resume`，前端 Wiki 工具列新增「🤖 自動維護 Agent」與 `#maintain-modal`（含「💬 前往討論」一鍵跳轉）
+- **2026-11-23 — LangGraph Phase 2: HITL Wiki Ingest & Duplicate Repair (`interrupt()` + Checkpointer)**
+  - `backend/graphs/checkpointer.py` — `AsyncSqliteSaver` 持久化於獨立 `data/checkpoints.db`；`cfg`（API Keys）僅透過執行期 `RunnableConfig` 傳入，絕不寫入 checkpoint
+  - `backend/graphs/wiki_hitl.py` — 統一 `ingest_qa` 與 `duplicate_merge` 的 HITL Graph（預覽 Diff → `approve` / 帶意見與上一版摘要 `replan` / `cancel`），套用前含樂觀鎖 stale conflict 檢查、`log.md` 快照與斷鏈掃描
+  - 新增 `POST /api/wiki/hitl/resume`、設定頁 `wiki.auto_apply_ingest` 開關，升級 `#repair-modal` 支援回饋重規劃與關閉防競態
+- **2026-11-19 — LangGraph Phase 1: Adaptive / Corrective RAG 智慧檢索路由 + 歷史對話開關**
+  - `backend/graphs/chat_rag.py` — `inspect_and_plan` → `execute_retrieval` → `evaluate_context` 條件重試迴圈 → `generate_answer`；嚴格遵守使用者勾選白名單；混合來源第 1 輪只挑 `SKILL.md` 章節、第 2 輪起解鎖改寫後的 `embedding` 查詢
+  - 新增設定頁 `rag.enabled` 與 `rag.max_retrieval_rounds`（1–5）、打字框 `☑ 歷史對話`（`use_history`）、DB `messages.retrieval_trace` 欄位與前端可折疊「🔍 檢索軌跡」
 - **2026-05-07 — Source-to-Wiki ingest**
   - `wiki._source_to_chunks(source, slug)` — skill.md 一章一 chunk（過長章節按段落切，cap `SOURCE_INGEST_CHUNK_BUDGET=12000` chars）；embedding-only 把連續 DB chunks 合併成 ~budget 大小的群組
   - `wiki._format_source_chunk(...)` — 把 slug / name / segment / 建議 citation / 內文組成 `_ingest` 用的 `new_content`

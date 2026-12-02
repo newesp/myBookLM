@@ -1,13 +1,18 @@
 # myBookLM
 
+**English** | [繁體中文](README.zh-TW.md)
+
 A local alternative to NotebookLM. The purpose is not to replicate NotebookLM’s functionality, but rather to enable choosing different AI providers for information retrieval and answering questions.
 
 ## Features
 
 - **PDF → Skill.md**: Use an LLM to rewrite a PDF as structured chapter knowledge files (slow, high quality, great for deep reading)
 - **PDF → Embedding**: Vectorize PDF text directly for similarity-based retrieval at query time (fast, 30–90 seconds, preserves original text)
-- **Hybrid RAG chat**: Select sources in the left panel; chat uses full-text injection for skill.md sources and top-k retrieval for embedding sources
-- **LLM Wiki**: An LLM-managed knowledge layer (concept / entity / summary / compare / synthesis pages) sitting on top of raw resources. Click 📖 存入 Wiki on any AI reply to file the Q&A back as wiki pages; check the pinned wiki entry in the source list to query it. No embeddings — the LLM navigates by reading `index.md` and following links. Powered by the [llm-wiki skill](backend/skills/llm-wiki/) which is portable to other projects.
+- **Adaptive / Corrective RAG chat (LangGraph)**: Strictly scoped to sources you check in the left panel. Reads lightweight indexes (`SKILL.md` chapter tables & `wiki/index.md`) first to pick relevant chapters/pages and rewrite embedding queries, evaluates context sufficiency, retries automatically up to the configured round limit, and displays a collapsible **🔍 檢索軌跡** (retrieval trace) per reply. Includes a **`☑ 歷史對話`** toggle in the chat bar to choose whether prior turns are included in retrieval and generation, plus a legacy fallback toggle in Settings.
+- **LLM Wiki + HITL & Maintenance Agent (LangGraph)**: An LLM-managed knowledge layer (concept / entity / summary / compare / synthesis pages) sitting on top of raw resources, powered by the portable [llm-wiki skill](backend/skills/llm-wiki/).
+  - **HITL Diff Preview (`interrupt()` + SQLite checkpointer)**: Clicking `📖 存入 Wiki` or repairing `duplicate` pages drafts changes in memory and pauses with a side-by-side LCS diff preview, optional human feedback replanning (`🔄 重新生成`), optimistic staleness checks, and automatic `log.md` snapshots (or enable one-click auto-apply for ingest in Settings).
+  - **Map-Reduce Smart Lint (`Send` API)**: Prioritizes structurally flagged & recently modified pages, groups remaining pages by type within model-safe budgets, lints batches in parallel, and deduplicates cross-batch findings.
+  - **Automated Maintenance Agent (`🤖 自動維護 Agent`)**: Runs structural + Map-Reduce LLM lint, fans out issues in parallel by category (`broken_link` / `orphan` / `duplicate` / `contradiction`), detects cross-issue page overlaps, pauses for human selection in a Maintenance Action Queue, and executes approved fixes safely in serialized order under lock.
 - **Save as source**: Save any AI reply as a new mini skill.md source
 - **Topics**: Group sources by topic — pick a topic in the sidebar to scope the source list and conversation history; sources can belong to multiple topics
 - **Multiple AI providers**: Claude / Gemini / Grok / OpenAI (ChatGPT) / Ollama (local) — switchable at any time
@@ -19,7 +24,8 @@ A local alternative to NotebookLM. The purpose is not to replicate NotebookLM’
 - **Backend**:
   - **[FastAPI](https://fastapi.tiangolo.com/)**: Asynchronous Python web framework providing high-performance REST APIs
   - **[Uvicorn](https://www.uvicorn.org/)**: ASGI server for running the FastAPI application
-  - **[SQLite](https://sqlite.org/)**: Embedded relational database for persistent storage (jobs, conversations, chat messages, topics, and vector chunks)
+  - **[LangGraph](https://langchain-ai.github.io/langgraph/)** + **`langgraph-checkpoint-sqlite`** / **`aiosqlite`**: Stateful workflow orchestration (`StateGraph`, conditional retry loops, `Send` API Map-Reduce, `interrupt()` / `Command(resume=...)` HITL, and persistent SQLite checkpoints in `data/checkpoints.db`)
+  - **[SQLite](https://sqlite.org/)**: Embedded relational database for persistent storage (`data/app.db` for jobs, conversations, chat messages, topics, and vector chunks; `data/checkpoints.db` for LangGraph HITL state)
   - **[HTTPX](https://www.python-httpx.org/)**: Fully async HTTP client for connecting to LLM provider APIs and local Ollama
   - **[pypdf](https://pypdf.readthedocs.io/)**: Pure-Python library for PDF text extraction and document handling
   - **[Pydantic](https://docs.pydantic.dev/)**: Data validation and configuration management
@@ -30,9 +36,10 @@ A local alternative to NotebookLM. The purpose is not to replicate NotebookLM’
 - **AI & RAG Engine**:
   - **[Ollama](https://ollama.com/)**: Local LLM runner and embedding service (`nomic-embed-text`)
   - **Multi-Provider LLM Integration**: Anthropic Claude, Google Gemini, xAI Grok, OpenAI (ChatGPT / compatible APIs), and Ollama
-  - **Hybrid RAG**: Direct full-text injection for `skill.md` sources, vector chunk retrieval via pure-Python cosine similarity for embedding sources, and two-pass routing for [LLM Wiki](backend/skills/llm-wiki/)
-- **DevOps & CI**:
+  - **Adaptive Hybrid RAG**: LangGraph planner/retriever/grader loop over `SKILL.md` chapter indexes, rewritten embedding queries, and [LLM Wiki](backend/skills/llm-wiki/) pages (with optional legacy direct-injection mode)
+- **DevOps & Testing**:
   - **GitHub Actions**: Automated CI workflow verifying Python compilation, FastAPI smoke testing, and JavaScript syntax
+  - **Pytest + `pytest-asyncio`**: Unit tests covering LangGraph Adaptive RAG, HITL checkpoints, Map-Reduce Smart Lint, and Maintenance Agent workflows
 
 ## Installation
 
@@ -79,13 +86,19 @@ myBookLM/
 ├── backend/
 │   ├── app.py          # FastAPI app factory
 │   ├── routes.py       # REST API endpoints
-│   ├── chat.py         # RAG logic (skill.md full-text + embedding top-k + wiki two-pass)
+│   ├── chat.py         # Chat orchestration (delegates to LangGraph RAG or legacy path)
+│   ├── graphs/         # LangGraph workflows
+│   │   ├── chat_rag.py         # Adaptive / Corrective RAG (plan → retrieve → evaluate loop)
+│   │   ├── checkpointer.py     # AsyncSqliteSaver helper for data/checkpoints.db
+│   │   ├── wiki_hitl.py        # HITL Wiki ingest & duplicate merge (interrupt + replan)
+│   │   ├── smart_lint.py       # Map-Reduce parallel Smart LLM Lint (Send API)
+│   │   └── wiki_maintainer.py  # Supervisor/Router Maintenance Agent (parallel plan → HITL → serialized apply)
 │   ├── conversion.py   # PDF → skill.md pipeline (multi-step LLM)
 │   ├── embedding.py    # PDF → embedding (Ollama nomic-embed-text)
 │   ├── llm.py          # Unified LLM interface (5 providers)
 │   ├── sources.py      # Source listing and deletion (clears DB chunks too)
 │   ├── topics.py       # Topic CRUD + many-to-many source membership
-│   ├── wiki.py         # LLM Wiki: ingest (Plan+Apply), Pass 1 page picking, info
+│   ├── wiki.py         # LLM Wiki core operations, deterministic lint, broken-link/orphan helpers
 │   ├── pdf_utils.py    # PDF text extraction (pypdf)
 │   ├── config.py       # Config read/write (data/config.json)
 │   ├── db.py           # SQLite schema (jobs / conversations / messages / chunks)
@@ -95,10 +108,17 @@ myBookLM/
 │   ├── index.html
 │   ├── styles.css
 │   └── app.js
+├── tests/              # Pytest unit tests for LangGraph workflows
 ├── raw_data/           # Place PDF files here (excluded from git)
 ├── resources/          # Generated sources from PDFs (excluded from git)
 ├── wiki/               # LLM-managed wiki (excluded from git, lazy-init on first ingest)
-└── data/               # SQLite DB + config.json (excluded from git)
+└── data/               # app.db + checkpoints.db + config.json (excluded from git)
+```
+
+## Testing
+
+```bash
+pytest -v tests/
 ```
 
 ## Usage
@@ -133,13 +153,15 @@ Sources can be grouped into topics so you can keep separate domains (e.g. 投資
 ### Chat
 
 1. Go to the Chat tab and check the sources you want to reference
-2. Type your question and press Enter or →
+2. Toggle **`☑ 歷史對話`** in the input bar if you want to include or isolate prior conversation history
+3. Type your question and press Enter or →
+4. Expand **🔍 檢索軌跡** below any AI reply to inspect which chapters, wiki pages, rewritten queries, and sufficiency evaluations ran in each retrieval round
 
 ### Settings
 
-Fill in API keys, select models, and adjust context limits in the Settings tab. Changes take effect immediately after saving.
+Fill in API keys, select models, adjust context limits, configure **智慧檢索路由 (LangGraph)** (`enabled` toggle + `max_retrieval_rounds` 1–5, default `2`), and configure **LLM Wiki** (`auto_apply_ingest` toggle + prompt template) in the Settings tab. Changes take effect immediately after saving.
 
-API keys are stored locally in `data/config.json` and are write-only through the browser API: the settings page can save or replace a key, but `GET /api/config` returns only `has_api_key`, not the key value. Leaving an API-key field blank preserves the existing key.
+API keys are stored locally in `data/config.json` and are write-only through the browser API: the settings page can save or replace a key, but `GET /api/config` returns only `has_api_key`, not the key value. Leaving an API-key field blank preserves the existing key. API keys are never persisted in LangGraph's `data/checkpoints.db` (runtime config is injected via `RunnableConfig`).
 
 Cloud providers receive selected source text, wiki pages, conversation history, and the current user message. Use Ollama for fully local processing when source privacy matters.
 
@@ -157,12 +179,15 @@ PDF uploads are accepted only as basename `.pdf` files, must start with a PDF he
 
 ## RAG strategy
 
-| Source type | How it is used at chat time |
-|-------------|----------------------------|
-| skill.md | Full text of SKILL.md + all chapter files injected into system prompt (up to the configured char limit) |
-| Embedding only | Query is embedded at request time → top-8 most similar chunks injected |
-| Both | skill.md full-text injection takes priority |
-| LLM Wiki (when checked) | Pass 1: model reads `index.md` and picks relevant pages. Pass 2: those page bodies are injected inside a configurable system-prompt block (Settings → LLM Wiki). Small wikis (under ~2k tokens) skip Pass 1 and dump everything. |
+By default, chat uses the **LangGraph Adaptive / Corrective RAG** workflow (`backend/graphs/chat_rag.py`), strictly bounded to the sources checked by the user (toggleable in Settings → 智慧檢索路由):
+
+| Source type | Adaptive RAG (default, LangGraph) | Legacy mode (`rag.enabled = false`) |
+|-------------|-----------------------------------|-------------------------------------|
+| skill.md | Reads `SKILL.md` index first and loads only the 1–3 relevant `chapters/*.md`; if the grader flags missing info, retries with different chapters | Full text of `SKILL.md` + all chapters injected up to char limit |
+| Embedding only | Planner rewrites self-contained queries (resolving pronouns / matching source language) → retrieves top-8 chunks; retries with refined queries if insufficient | Raw user query embedded → top-8 chunks injected |
+| Both (`skill.md` + embedding) | Round 1 picks `SKILL.md` chapters only (clean structure); Round 2+ unlocks rewritten embedding queries for fine-grained quotes/details | `skill.md` full-text injection takes priority |
+| LLM Wiki (when checked) | Large wikis pick pages via `index.md` inside the unified planner; small wikis (< 8,000 chars) dump all pages directly and skip redundant grading | Two-pass retrieval (`pick_pages` → system prompt block) |
+| No sources selected | Skips planner and grader completely (single LLM call) | Direct LLM call |
 
 ## LLM Wiki
 
@@ -192,17 +217,20 @@ wiki/
 | GET | `/wiki/index` | Raw `index.md` content |
 | GET | `/wiki/log` | Raw `log.md` content |
 | POST | `/wiki/init` | Manually scaffold the wiki (otherwise auto-init on first ingest) |
-| POST | `/wiki/ingest/qa` | `{question, answer}` → run Plan + Apply, regen index, append log |
+| POST | `/wiki/ingest/qa` | `{question, answer}` → LangGraph HITL ingest: pauses with `status="pending_review"` + diff preview (`thread_id`) for approval/feedback replanning, or applies immediately when `wiki.auto_apply_ingest=true` |
 | GET | `/wiki/ingest/source/preview?slug=...` | Pre-flight count of how many chunks an existing source would produce. No LLM cost |
 | POST | `/wiki/ingest/source` | `{slug}` → chunked ingest of an existing skill.md or embedding source's full content. One Plan+Apply pass per chunk |
 | POST | `/wiki/lint` | Cheap structural lint (broken links, orphans, missing sections, empty pages) — no LLM cost |
-| POST | `/wiki/lint/llm` | LLM-based semantic lint (duplicates, contradictions, stale claims) — costs tokens |
+| POST | `/wiki/lint/llm` | Map-Reduce parallel Smart LLM lint (`Send` API): prioritizes flagged/recent pages, batches within model-safe budgets, and deduplicates semantic issues across batches — costs tokens |
 | POST | `/wiki/fix-broken-link` | `{from_path, to_path}` → unlinks every broken `[text](to)` in the page, keeping the visible text |
 | POST | `/wiki/migrate/sources-plaintext` | One-shot: flatten every page's `## Sources` markdown links to plain text (idempotent) |
 | POST | `/wiki/repair/orphan` | `{page}` → LLM picks partners and adds bidirectional cross-references — costs tokens |
-| POST | `/wiki/repair/discuss` | `{issue}` → create a fresh conversation seeded for human-in-the-loop discussion of a lint issue (typically `contradiction`); returns `{conversation_id, seed_message, ...}`. No LLM call here — the user reviews the seed in the chat input and sends it; the regular `/chat` path delivers wiki context |
-| POST | `/wiki/repair/plan` | `{issue}` (duplicate only) → LLM produces a plan-only merge proposal: picks primary/secondary and writes `merged_content` + redirect stub. Returns `{plan_id, primary, secondary, actions[], reasoning, ...}`. Cached 5 min, no files modified — costs tokens |
-| POST | `/wiki/repair/apply` | `{plan_id}` → apply a planned repair, snapshotting old page contents into `log.md` first. Single-use; plan is consumed on success |
+| POST | `/wiki/repair/discuss` | `{issue}` → create a fresh conversation seeded for human-in-the-loop discussion of a lint issue (typically `contradiction`); returns `{conversation_id, seed_message, ...}`. No LLM call here |
+| POST | `/wiki/repair/plan` | `{issue}` (duplicate only) → starts a LangGraph HITL `duplicate_merge` thread persisted in `data/checkpoints.db`; returns diff preview without touching disk — costs tokens |
+| POST | `/wiki/repair/apply` | `{plan_id}` → approves and applies a paused repair thread (delegates to `/wiki/hitl/resume`) |
+| POST | `/wiki/hitl/resume` | `{thread_id, decision: "approve"|"replan"|"cancel", feedback}` → resumes a paused HITL ingest or duplicate-merge thread (with optimistic staleness check, `log.md` snapshots, and broken-link scan on apply) |
+| POST | `/wiki/maintain/start` | `{include_llm_lint}` → runs the Wiki Maintenance Supervisor Agent (diagnostics → parallel category routing → conflict detection) and pauses at `interrupt()` with a selectable Action Queue |
+| POST | `/wiki/maintain/resume` | `{thread_id, decision: "apply"|"cancel", selected_ids}` → executes selected maintenance proposals sequentially under lock (`duplicate` → `broken_link` → `orphan` → `contradiction` conversations) |
 
 **Cost note**: Each `📖 存入 Wiki` typically runs 1 Plan call + 2–4 Apply calls (one per page). Use a cheaper model in Settings if budget-sensitive — the Plan/Apply prompts are language-neutral and work with all five providers.
 
